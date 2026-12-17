@@ -2,6 +2,11 @@
 
 All notable changes to `ai-photo-studio` are documented in this file.
 
+## [4.1.1] - 2026-12-17
+
+### Fixed
+- **Windows-Safe Atomic File Writes (`lib/atomic-fs.cjs`, `lib/store.cjs`, `lib/installers.cjs`, `lib/craft-research.cjs`):** Extracted a shared `atomicWriteFile` helper with unique random `.tmp` suffixes, transient `EPERM`/`EBUSY`/`EACCES` rename retries, `copyFileSync` fallback (also on `EXDEV`), strict symlink/non-file target refusal before write and fallback copy, and guaranteed temporary file cleanup. Prevents Windows `EPERM` rename failures when updating `job.json` or MCP client configs.
+
 ## [4.1.0] - 2026-11-25
 
 ### Security & Hardening (P1)

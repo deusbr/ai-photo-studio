@@ -8,6 +8,8 @@ const http = require('node:http');
 const vm = require('node:vm');
 const { spawnSync } = require('node:child_process');
 const { StudioStore } = require('../lib/store.cjs');
+const { atomicWriteFile } = require('../lib/atomic-fs.cjs');
+const { installStudioClients, getClientTargets } = require('../lib/installers.cjs');
 const { inspectImageFile } = require('../lib/image-meta.cjs');
 const { mergeCraftOptions } = require('../lib/orchestrator.cjs');
 const { createStudioWebServer } = require('../lib/studio-web.cjs');
@@ -188,6 +190,81 @@ test('atomic writes use random suffix and clean failed temporary writes', t => {
     assert.throws(() => store.writeJob(job), /simulated rename/);
   } finally { fs.renameSync = original; }
   assert.match(tmp, /\.[a-f0-9]{8}\.tmp$/); assert.equal(fs.existsSync(tmp), false); assert.equal(store.readJob(job.id).id, job.id);
+});
+test('atomic writes recover from Windows EPERM/EBUSY/EXDEV rename locks and refuse symlink targets', t => {
+  const store = fixture(t); const job = store.createJobFromBuffer({ fileName: 'anchor.png', buffer: png() });
+  const originalRename = fs.renameSync;
+  const originalLstat = fs.lstatSync;
+  let renameAttempts = 0;
+  try {
+    fs.renameSync = () => {
+      renameAttempts += 1;
+      const err = new Error('operation not permitted');
+      err.code = 'EPERM';
+      throw err;
+    };
+    job.essenceAnalysis = 'recovered after EPERM';
+    store.writeJob(job);
+    assert.equal(renameAttempts, 3);
+    assert.equal(store.readJob(job.id).essenceAnalysis, 'recovered after EPERM');
+    assert.deepEqual(fs.readdirSync(store.jobDir(job.id)).filter(f => f.endsWith('.tmp')), []);
+
+    let ebusyAttempts = 0;
+    fs.renameSync = (src, dest) => {
+      ebusyAttempts += 1;
+      if (ebusyAttempts === 1) {
+        const err = new Error('resource busy');
+        err.code = 'EBUSY';
+        throw err;
+      }
+      return originalRename.call(fs, src, dest);
+    };
+    job.essenceAnalysis = 'recovered on retry after EBUSY';
+    store.writeJob(job);
+    assert.equal(ebusyAttempts, 2);
+    assert.equal(store.readJob(job.id).essenceAnalysis, 'recovered on retry after EBUSY');
+
+    let exdevAttempts = 0;
+    fs.renameSync = () => {
+      exdevAttempts += 1;
+      const err = new Error('cross-device link not permitted');
+      err.code = 'EXDEV';
+      throw err;
+    };
+    job.essenceAnalysis = 'recovered after EXDEV';
+    store.writeJob(job);
+    assert.equal(exdevAttempts, 1);
+    assert.equal(store.readJob(job.id).essenceAnalysis, 'recovered after EXDEV');
+    assert.deepEqual(fs.readdirSync(store.jobDir(job.id)).filter(f => f.endsWith('.tmp')), []);
+
+    const clientHome = path.join(store.studioHome, 'client-home');
+    const targets = getClientTargets({ home: clientHome, appdata: path.join(clientHome, 'AppData'), platform: 'win32' })
+      .filter(target => target.id === 'claude-code');
+    const installed = installStudioClients({ targets });
+    assert.equal(installed[0].mcpInstalled, true);
+    assert.match(fs.readFileSync(targets[0].configPath, 'utf8'), /ai-photo-studio/);
+    assert.deepEqual(fs.readdirSync(path.dirname(targets[0].configPath)).filter(f => f.endsWith('.tmp')), []);
+
+    const guardedTarget = path.join(store.studioHome, 'symlink-target.json');
+    fs.lstatSync = (p) => (p === guardedTarget ? { isSymbolicLink: () => true, isFile: () => false } : originalLstat.call(fs, p));
+    assert.throws(() => atomicWriteFile(guardedTarget, '{"ok":false}'), /symbolic link or non-file target/);
+
+    let checks = 0;
+    fs.lstatSync = (p) => {
+      if (p === guardedTarget) {
+        checks += 1;
+        return checks === 1
+          ? { isSymbolicLink: () => false, isFile: () => true }
+          : { isSymbolicLink: () => true, isFile: () => false };
+      }
+      return originalLstat.call(fs, p);
+    };
+    assert.throws(() => atomicWriteFile(guardedTarget, '{"ok":false}'), /symbolic link or non-file target/);
+    assert.deepEqual(fs.readdirSync(store.studioHome).filter(f => f.endsWith('.tmp')), []);
+  } finally {
+    fs.renameSync = originalRename;
+    fs.lstatSync = originalLstat;
+  }
 });
 test('CLI rejects unknown and incomplete flags and preserves help aliases', () => {
   const cli = path.resolve(__dirname, '../bin/ai-photo-studio.cjs');
